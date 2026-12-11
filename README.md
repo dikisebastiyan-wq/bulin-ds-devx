@@ -78,7 +78,7 @@ Network: **preprod** (`CARDANO_NETWORK=preprod`).
 | Item | Value |
 |---|---|
 | Script address (preprod) | `addr_test1wqx2f4xfttw7lslp6ufafzygttzlcrjc3d7dwycu6l04dkcg9ck08` |
-| Script hash | `9e0457d132528c05702992d6d267f1c24f627c0b5fd513a09ca316c2` |
+| Script hash | `0ca4d4c95addefc3e1d713d488885ac5fc0e588b7cd7131cd7df56db` |
 | Minting policy | **None — VestPay has no minting policy** (no token is minted) |
 | Validator | `vestpay.spend`, Plutus V3, no parameters |
 | Demo lock tx | _pending — see below_ |
