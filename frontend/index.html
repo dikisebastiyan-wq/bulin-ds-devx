@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>VestPay — Cardano DevX (Preprod)</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>VestPay</h1>
+        <p class="sub">Linear vesting vault — Cardano DevX Hackathon · tim bulin-ds · <strong>Preprod</strong></p>
+        <p id="blueprint-status" class="status">Memuat blueprint…</p>
+        <p id="script-address" class="mono small"></p>
+      </header>
+
+      <section class="card">
+        <h2>Wallet</h2>
+        <div class="row">
+          <select id="wallet-select" aria-label="Pilih wallet"></select>
+          <button id="connect-btn" type="button">Connect wallet</button>
+          <button id="disconnect-btn" type="button" class="ghost">Disconnect</button>
+        </div>
+        <p id="wallet-info" class="small">Belum terhubung. Butuh wallet CIP-30 (Eternl / Nami / Lace) di jaringan preprod.</p>
+      </section>
+
+      <section class="card">
+        <h2>Lock — kunci lovelace baru</h2>
+        <form id="lock-form">
+          <label>Beneficiary (alamat bech32)
+            <input id="beneficiary" type="text" placeholder="addr_test1…" required />
+          </label>
+          <label>Jumlah (ADA)
+            <input id="amount-ada" type="number" min="1" step="0.000001" value="10" required />
+          </label>
+          <div class="grid2">
+            <label>Start <input id="start" type="datetime-local" required /></label>
+            <label>Cliff <input id="cliff" type="datetime-local" required /></label>
+            <label>End <input id="end" type="datetime-local" required /></label>
+            <label>Recovery time <input id="recovery" type="datetime-local" required /></label>
+          </div>
+          <p class="small">Invarian: start &lt; cliff ≤ end ≤ recovery_time. Locker adalah wallet yang terhubung.</p>
+          <button id="lock-btn" type="submit">Lock</button>
+        </form>
+      </section>
+
+      <section class="card">
+        <h2>Vesting di script ini</h2>
+        <div class="row">
+          <button id="refresh-btn" type="button" class="ghost">Refresh daftar</button>
+          <span id="list-count" class="small"></span>
+        </div>
+        <div id="vesting-list"><p class="small">Memuat…</p></div>
+      </section>
+
+      <section class="card">
+        <h2>Log</h2>
+        <pre id="log" class="log"></pre>
+      </section>
+
+      <footer class="small">
+        Provider: Koios public API (preprod) — tanpa key. Override lewat
+        <code>VITE_BLOCKFROST_API_KEY</code> / <code>VITE_KOIOS_URL</code> (lihat .env.example).
+        Script address dibaca dari <code>blueprint/plutus.json</code>, bukan hardcode.
+      </footer>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

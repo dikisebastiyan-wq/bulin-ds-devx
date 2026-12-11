@@ -1,50 +1,272 @@
+import { MeshWallet, outputOf, resolvePaymentKeyHash } from "@meshsdk/core";
 import { describe, expect, it } from "vitest";
 
 import {
   getBundledValidators,
-  GiftCardContract,
   hasBundledBlueprint,
+  hasVestPayBlueprint,
+  VestPayContract,
+  type VestPayValidators,
 } from "./contract.js";
+import {
+  deserializeVestPayDatum,
+  serializeVestPayDatum,
+  type VestPayDatum,
+} from "./datum.js";
+import { bundledBlueprint } from "./blueprint.generated.js";
 
-// The blueprint is bundled before tests run (the npm "pretest" hook calls
-// scripts/bundle-blueprint.mjs), so these run only once the on-chain component
-// has been built. They need no wallet or network — script parameterisation and
-// address derivation are pure.
-const bundled = hasBundledBlueprint();
+// Offline tests: no wallet, no network. The transaction builds use an
+// explicit protocol-params snapshot, `evaluator: null` (redeemers keep their
+// declared ex-units) and a payer snapshot, so `build` performs no I/O.
+// They validate structure (inputs, outputs, datum, required signer, fee),
+// NOT on-chain validity — that needs the real validator + a devnet.
 
-// A throwaway seed UTxO — script derivation is pure, so any well-formed
-// reference works for an offline test.
-const SEED_UTXO = {
-  txHash: "0000000000000000000000000000000000000000000000000000000000000000",
-  outputIndex: 0,
+// Well-known test mnemonic (abandon ×11 + about). No real funds; the derived
+// address is only a change address for offline builds.
+const TEST_MNEMONIC =
+  "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+const DAY = 24 * 60 * 60 * 1000;
+const NOW = Date.now();
+// Test addresses (derived from well-known BIP39 test mnemonics; no real funds).
+const BENEFICIARY =
+  "addr_test1qq8ac7qqy0vtulyl7wntmsxc6wex80gvcyjy33qffrhm7sh927ysx5sftuw0dlft05dz3c7revpf7jx0xnlcjz3g69mqkt5dmn";
+const LOCKER =
+  "addr_test1qzttdu6d96klw8xvme7ctwuv0jg7xns0vm35ksv4l722aupyayzk39uascqj78hynwh3ax5w8ch5n9062k0vpnj3dlpsjt6afz";
+const BENEFICIARY_HASH = resolvePaymentKeyHash(BENEFICIARY);
+const LOCKER_HASH = resolvePaymentKeyHash(LOCKER);
+
+const DATUM: VestPayDatum = {
+  beneficiary: BENEFICIARY,
+  locker: LOCKER,
+  start: NOW - 10 * DAY,
+  cliff: NOW - 5 * DAY,
+  end: NOW + 5 * DAY,
+  recoveryTime: NOW + 10 * DAY,
+  total: 10_000_000n,
+  claimed: 0n,
 };
 
-describe("GiftCard off-chain", () => {
-  it.runIf(bundled)("bundles both validators from the blueprint", () => {
-    const { giftCard, redeem } = getBundledValidators();
-    expect(giftCard.length).toBeGreaterThan(0);
-    expect(redeem.length).toBeGreaterThan(0);
+/** Realistic Conway-era protocol parameters (preprod values). */
+const PARAMS = {
+  epoch: 0,
+  minFeeA: 44,
+  minFeeB: 155381,
+  maxBlockSize: 90112,
+  maxTxSize: 16384,
+  maxBlockHeaderSize: 1100,
+  keyDeposit: 2000000,
+  poolDeposit: 500000000,
+  decentralisation: 0,
+  minPoolCost: "340000000",
+  priceMem: 0.0577,
+  priceStep: 0.0000721,
+  maxTxExMem: "14000000",
+  maxTxExSteps: "10000000000",
+  maxBlockExMem: "62000000",
+  maxBlockExSteps: "40000000000",
+  maxValSize: 5000,
+  collateralPercent: 150,
+  maxCollateralInputs: 3,
+  coinsPerUtxoSize: 4310,
+  minFeeRefScriptCostPerByte: 15,
+};
+
+/**
+ * Dummy V3 cost model (all zeros). The offline builds never evaluate, but the
+ * builder still needs a V3 cost model to compute the script-data hash.
+ * Production builds read the real cost models from the provider.
+ */
+const COST_MODELS: number[][] = [[], [], new Array<number>(201).fill(0)];
+
+/**
+ * A compiled script to build against. Prefers the real VestPay validator when
+ * the blueprint has it; otherwise any bundled spend validator (the giftcard
+ * redeem script, before Lane A regenerates) as a structural stand-in — the
+ * offline builds never evaluate the script.
+ */
+function testValidators(): VestPayValidators | null {
+  if (hasVestPayBlueprint()) return getBundledValidators();
+  if (bundledBlueprint) {
+    const spend = bundledBlueprint.validators.find((v) =>
+      v.title.endsWith(".spend"),
+    );
+    if (spend) return { vestPay: spend.compiledCode };
+  }
+  return null;
+}
+
+const validators = testValidators();
+const hasScript = validators !== null;
+
+async function testContract(): Promise<VestPayContract> {
+  const wallet = new MeshWallet({
+    networkId: 0,
+    fetcher: {},
+    submitter: {},
+    key: { type: "mnemonic", words: TEST_MNEMONIC.split(" ") },
+  } as never);
+  await wallet.init();
+  const changeAddress = await wallet.getChangeAddress();
+  return new VestPayContract({
+    provider: undefined as never,
+    wallet: {
+      changeAddress,
+      utxos: [
+        {
+          txHash: "22".repeat(32),
+          outputIndex: 0,
+          address: changeAddress,
+          value: { lovelace: 20_000_000n },
+        },
+        {
+          txHash: "33".repeat(32),
+          outputIndex: 0,
+          address: changeAddress,
+          value: { lovelace: 5_000_000n },
+        },
+      ],
+    },
+    network: "preprod",
+    validators: validators!,
+    evaluator: null,
+    params: PARAMS,
+    costModels: COST_MODELS,
   });
+}
 
-  it.runIf(bundled)(
-    "derives a policy id and redeem address from the bundled blueprint",
+/** A vesting UTxO in the flat Mesh 2.x shape, datum inline as CBOR hex. */
+function vestingUtxo(scriptAddress: string, datum: VestPayDatum, lovelace: bigint) {
+  return {
+    txHash: "11".repeat(32),
+    outputIndex: 0,
+    address: scriptAddress,
+    value: { lovelace },
+    datum: {
+      type: "inline",
+      data: { type: "CBOR", content: serializeVestPayDatum(datum) },
+    },
+  };
+}
+
+describe("VestPay off-chain", () => {
+  it.runIf(hasBundledBlueprint())(
+    "reports the VestPay validator when bundled, else says so clearly",
     () => {
-      // No validators passed — the contract uses the bundled blueprint.
-      const contract = new GiftCardContract({
-        // Pure derivation does not touch these; cast for the offline test.
-        provider: undefined as never,
-        wallet: undefined as never,
-        network: "preview",
-      });
-
-      const scripts = contract.getScripts("hello world", SEED_UTXO);
-
-      // Policy id is a 28-byte blake2b-224 hash → 56 hex chars.
-      expect(scripts.policyId).toMatch(/^[0-9a-f]{56}$/);
-      // Preview/preprod script addresses are bech32 with the `addr_test` HRP.
-      expect(scripts.redeemAddress.startsWith("addr_test")).toBe(true);
-      // The asset unit is policy id + hex token name ("hello world").
-      expect(scripts.unit).toBe(scripts.policyId + "68656c6c6f20776f726c64");
+      if (hasVestPayBlueprint()) {
+        const { vestPay } = getBundledValidators();
+        expect(vestPay.length).toBeGreaterThan(0);
+      } else {
+        expect(() => getBundledValidators()).toThrow(/VestPay spend validator not found/);
+      }
     },
   );
+
+  it.runIf(hasScript)("derives a preprod script address from the validator", async () => {
+    const contract = await testContract();
+    const address = contract.scriptAddress();
+    expect(address.startsWith("addr_test")).toBe(true);
+    expect(contract.scriptHash()).toMatch(/^[0-9a-f]{56}$/);
+  });
+
+  it.runIf(hasScript)("builds a lock transaction offline", async () => {
+    const contract = await testContract();
+    const built = await contract.lock(DATUM);
+    expect(typeof built.tx).toBe("string");
+    expect(built.tx.length).toBeGreaterThan(0);
+    expect(built.fee).toBeGreaterThan(0n);
+    const lockOut = outputOf(built, "vestPayLock");
+    expect(lockOut.address).toBe(contract.scriptAddress());
+    expect(lockOut.value.lovelace).toBe(DATUM.total);
+    // The inline datum on the lock output decodes back to the lock terms.
+    const datum = deserializeVestPayDatum(lockOut.datum!.data.content);
+    expect(datum).toEqual({ ...DATUM, claimed: 0n });
+  });
+
+  it.runIf(hasScript)("refuses to lock an invalid schedule", async () => {
+    const contract = await testContract();
+    await expect(
+      contract.lock({ ...DATUM, cliff: DATUM.start }),
+    ).rejects.toThrow(/start < cliff/);
+  });
+
+  it.runIf(hasScript)("builds a partial claim with a continuing output", async () => {
+    const contract = await testContract();
+    // At the schedule midpoint half the total is vested: 5 of 10 ADA.
+    const mid = DATUM.start + (DATUM.end - DATUM.start) / 2;
+    const utxo = vestingUtxo(contract.scriptAddress(), DATUM, DATUM.total);
+    const built = await contract.claim(utxo as never, { now: mid });
+    expect(built.fee).toBeGreaterThan(0n);
+    // The beneficiary's key hash must be a required signer of the tx.
+    expect(built.tx).toContain(BENEFICIARY_HASH);
+    // Explicit payout: 5 ADA to the beneficiary address.
+    const paid = outputOf(built, "vestPayPaid");
+    expect(paid.address).toBe(BENEFICIARY);
+    expect(paid.value.lovelace).toBe(5_000_000n);
+    // Continuing output: 5 ADA back to the script, claimed updated to 5 ADA.
+    const cont = outputOf(built, "vestPayLock");
+    expect(cont.address).toBe(contract.scriptAddress());
+    expect(cont.value.lovelace).toBe(5_000_000n);
+    const datum = deserializeVestPayDatum(cont.datum!.data.content);
+    expect(datum.claimed).toBe(5_000_000n);
+    expect(datum.total).toBe(DATUM.total);
+  });
+
+  it.runIf(hasScript)("builds a full claim with no continuing output", async () => {
+    const contract = await testContract();
+    const utxo = vestingUtxo(contract.scriptAddress(), DATUM, DATUM.total);
+    const built = await contract.claim(utxo as never, { now: DATUM.end + DAY });
+    expect(built.fee).toBeGreaterThan(0n);
+    // Full payout, no continuing output.
+    const paid = outputOf(built, "vestPayPaid");
+    expect(paid.address).toBe(BENEFICIARY);
+    expect(paid.value.lovelace).toBe(10_000_000n);
+    expect(() => outputOf(built, "vestPayLock")).toThrow();
+  });
+
+  it.runIf(hasScript)("refuses a claim before the cliff", async () => {
+    const contract = await testContract();
+    const utxo = vestingUtxo(contract.scriptAddress(), DATUM, DATUM.total);
+    await expect(contract.claim(utxo as never, { now: DATUM.cliff - 1 })).rejects.toThrow(
+      /Nothing claimable/,
+    );
+  });
+
+  it.runIf(hasScript)("builds a cancel after recovery_time", async () => {
+    const contract = await testContract();
+    const utxo = vestingUtxo(contract.scriptAddress(), DATUM, DATUM.total);
+    const built = await contract.cancel(utxo as never, { now: DATUM.recoveryTime });
+    expect(built.fee).toBeGreaterThan(0n);
+    // The locker's key hash must be a required signer of the tx.
+    expect(built.tx).toContain(LOCKER_HASH);
+    // Exact funding: due (10 ADA) all goes to the beneficiary, nothing left
+    // for the locker, and no continuing output: the vault closes.
+    const due = outputOf(built, "vestPayDue");
+    expect(due.address).toBe(BENEFICIARY);
+    expect(due.value.lovelace).toBe(10_000_000n);
+    expect(() => outputOf(built, "vestPayRemainder")).toThrow();
+    expect(() => outputOf(built, "vestPayLock")).toThrow();
+  });
+
+  it.runIf(hasScript)("splits an overfunded vault on cancel", async () => {
+    const contract = await testContract();
+    // Vault holds 11 ADA for a 10 ADA schedule: due 10 ADA to the
+    // beneficiary, 1 ADA of overfunding back to the locker.
+    const utxo = vestingUtxo(contract.scriptAddress(), DATUM, 11_000_000n);
+    const built = await contract.cancel(utxo as never, { now: DATUM.recoveryTime });
+    const due = outputOf(built, "vestPayDue");
+    expect(due.address).toBe(BENEFICIARY);
+    expect(due.value.lovelace).toBe(10_000_000n);
+    const remainder = outputOf(built, "vestPayRemainder");
+    expect(remainder.address).toBe(LOCKER);
+    expect(remainder.value.lovelace).toBe(1_000_000n);
+  });
+
+  it.runIf(hasScript)("refuses a cancel before recovery_time", async () => {
+    const contract = await testContract();
+    const utxo = vestingUtxo(contract.scriptAddress(), DATUM, DATUM.total);
+    await expect(
+      contract.cancel(utxo as never, { now: DATUM.recoveryTime - 1 }),
+    ).rejects.toThrow(/Cannot cancel before recovery_time/);
+  });
 });

@@ -33,6 +33,16 @@ test-integration:
     @echo '{{BOLD + CYAN}}▶ devnet · integration test · Yaci DevKit{{NORMAL}}'
     @just -f devnet/Justfile test
 
+# --- Frontend (Vite + MeshJS) ---
+# DELIBERATE exception to the "dev is never aggregated" rule (AGENTS.md):
+# the user asked for ONE command that serves the VestPay dApp, so `just
+# frontend` delegates to the frontend component's own `dev` (Vite on
+# http://127.0.0.1:5173). It is the only long-running target aggregated at
+# the top level, and it terminates only when the user stops it (Ctrl+C).
+frontend:
+    @echo '{{BOLD + CYAN}}▶ frontend · serving VestPay dApp · http://127.0.0.1:5173{{NORMAL}}'
+    @just -f frontend/Justfile dev
+
 # --- Aggregate tasks ---
 build: build-on-chain build-off-chain
     @echo '{{BOLD + GREEN}}✓ Build complete{{NORMAL}}'

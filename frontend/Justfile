@@ -1,0 +1,30 @@
+# Frontend component (Vite + MeshJS) — VestPay dApp
+# Part of bulin-ds-devx
+#
+# Single-page app against PREPROD: CIP-30 wallet connect, lock / claim /
+# cancel against the VestPay script. Reads the blueprint from
+# public/plutus.json (copied from ../blueprint/plutus.json by the build/dev
+# hooks) — never hardcodes the script address. Provider default is the
+# keyless Koios public API (preprod); override with VITE_BLOCKFROST_API_KEY
+# or VITE_KOIOS_URL — see .env.example.
+
+_install:
+    @if [ ! -d node_modules ] || [ package.json -nt node_modules ]; then npm install --no-fund --no-audit --loglevel=error; fi
+
+# Build the static app into dist/ (blueprint copied first, then typechecked).
+build: _install
+    @npm run --silent build
+
+test: _install
+    @npm run --silent test
+
+# Serve the app for development (http://127.0.0.1:5173).
+dev: _install
+    npm run dev
+
+# Serve the production build (http://127.0.0.1:5173).
+preview: _install build
+    npm run preview
+
+clean:
+    @rm -rf node_modules dist public/plutus.json
