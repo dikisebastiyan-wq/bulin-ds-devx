@@ -81,24 +81,20 @@ Network: **preprod** (`CARDANO_NETWORK=preprod`).
 | Script hash | `0ca4d4c95addefc3e1d713d488885ac5fc0e588b7cd7131cd7df56db` |
 | Minting policy | **None — VestPay has no minting policy** (no token is minted) |
 | Validator | `vestpay.spend`, Plutus V3, no parameters |
-| Demo lock tx | _pending — see below_ |
-| Demo claim tx | _pending — see below_ |
+| Demo lock tx | [`ee3d78cce735238a72af91d68ed3e35bdcd0bf5e8bfc97dd54102337f1b4e3dc`](https://preprod.cardanoscan.io/transaction/ee3d78cce735238a72af91d68ed3e35bdcd0bf5e8bfc97dd54102337f1b4e3dc) (block 5514984) — 5 ADA locked |
+| Demo claim tx | [`9a3f7ffd29c352fc7719ef8ed13eb3e8cc8938be46875e2c3cd3adfc398aec5d`](https://preprod.cardanoscan.io/transaction/9a3f7ffd29c352fc7719ef8ed13eb3e8cc8938be46875e2c3cd3adfc398aec5d) (block 5515041) — **partial claim** 1.729166 ADA to beneficiary, fee 391,483 lovelace; 3.270834 ADA remains locked in the script (continuing datum) |
 
 Explorer: [preprod.cardanoscan.io](https://preprod.cardanoscan.io) ·
 [preprod.cexplorer.io](https://preprod.cexplorer.io) ·
 [explorer.cardano.org/preprod](https://explorer.cardano.org/preprod)
 
-> **Status 11 Dec 2026 ~10:45 WITA:** script address and hash above are
-> derived from the current `blueprint/plutus.json` (validator
-> `vestpay.vestpay.spend`). They **must be re-verified after the final
-> rebuild** — if Lane A rebuilds the validator, the hash changes. The
-> on-chain demo lock (5 ADA, cliff 10 min, end 1 h, recovery 2 h) is
-> **blocked on faucet funding**: the deploy wallet is created (see
-> [`deploy/PREPROD.md`](deploy/PREPROD.md)) but holds 0 tADA, and the
-> official preprod faucet needs a captcha click (or a valid API key) that
-> this agent cannot complete on its own. Once funded, the demo lock +
-> claim run from the off-chain CLI and the tx hashes land here and in
-> `deploy/PREPROD.md`.
+> **Status 11 Dec 2026 ~11:10 WITA — demo verified on preprod:**
+> lock + **partial claim** of 5 ADA (cliff 10 min, end 1 h, recovery 2 h)
+> executed live from the off-chain CLI; see [`deploy/PREPROD.md`](deploy/PREPROD.md)
+> for tx hashes and the two bugs found live (slot-rounding of the validity
+> lower bound, and the redeemer ex-units ceiling) with their fixes. Script
+> address and hash above are derived from the current
+> `blueprint/plutus.json` (validator `vestpay.vestpay.spend`).
 
 ## Quick Start
 

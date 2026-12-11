@@ -60,6 +60,20 @@ Karena ledger menjamin slot asli `>= lower bound` dan `vested` monoton naik,
 beneficiary tidak pernah menarik lebih dari yang benar-benar sudah vest saat
 inklusi.
 
+> **Penyelarasan slot (ditemukan live di preprod, 11 Des 2026).** Mesh
+> mengubah `validity({ from: now })` menjadi slot dengan
+> `slotAt(network, now, "up")`, dan ledger melaporkan lower bound sebagai
+> waktu POSIX awal slot itu — jadi `now` yang dilihat validator adalah
+> `timeAt(slotAt(now, "up"))`, sampai satu slot (1 detik di preprod) LEBIH
+> LAMBAT dari jam dinding. Pada 5 ADA selama 60 menit itu ≈ 1,4 lovelace
+> per detik: cukup untuk membuat validator menuntut `paid` lebih besar dari
+> yang dibayar builder, dan script gagal. Karena itu builder WAJIB menghitung
+> SEMUA besaran yang bergantung waktu (`paid`, datum lanjutan `claimed'`,
+> dan validity range itu sendiri) dari `now` yang sudah disejajarkan slot,
+> bukan dari jam dinding mentah — klaim yang dibangun dari `Date.now()`
+> tanpa penyelarasan bisa gagal evaluasi script. Aturan yang sama berlaku
+> untuk `cancel` (`due` dihitung pada `now` yang disejajarkan).
+
 ```
 now < cliff  -> 0
 now >= end   -> total

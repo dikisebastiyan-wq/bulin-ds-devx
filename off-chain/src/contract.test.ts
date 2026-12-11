@@ -1,16 +1,19 @@
-import { MeshWallet, outputOf, resolvePaymentKeyHash } from "@meshsdk/core";
+import { MeshWallet, outputOf, resolvePaymentKeyHash, slotAt, timeAt } from "@meshsdk/core";
 import { describe, expect, it } from "vitest";
 
 import {
+  DEFAULT_EX_UNITS,
   getBundledValidators,
   hasBundledBlueprint,
   hasVestPayBlueprint,
+  MEASURED_CLAIM_EX_UNITS,
   VestPayContract,
   type VestPayValidators,
 } from "./contract.js";
 import {
   deserializeVestPayDatum,
   serializeVestPayDatum,
+  vestedOf,
   type VestPayDatum,
 } from "./datum.js";
 import { bundledBlueprint } from "./blueprint.generated.js";
@@ -162,6 +165,22 @@ describe("VestPay off-chain", () => {
     },
   );
 
+  it("declares a redeemer ex-units ceiling above the measured script cost", () => {
+    // Regression test for the live preprod failure of 11 Dec 2026: the
+    // validator needs 446,196 mem / 161,798,046 steps on a claim, but the
+    // redeemer ceiling used to be 1M mem / 100M steps, so evaluation failed
+    // (first at the node, then at the local evaluator). The ceiling must
+    // keep headroom over the measured cost — offline tests never evaluate,
+    // so without this pin the constant could silently regress again.
+    expect(DEFAULT_EX_UNITS.mem).toBeGreaterThan(MEASURED_CLAIM_EX_UNITS.mem);
+    expect(DEFAULT_EX_UNITS.steps).toBeGreaterThanOrEqual(
+      1.5 * MEASURED_CLAIM_EX_UNITS.steps,
+    );
+    // And stay far below the per-tx limits (14M mem / 10B steps).
+    expect(DEFAULT_EX_UNITS.mem).toBeLessThan(14_000_000);
+    expect(DEFAULT_EX_UNITS.steps).toBeLessThan(10_000_000_000);
+  });
+
   it.runIf(hasScript)("derives a preprod script address from the validator", async () => {
     const contract = await testContract();
     const address = contract.scriptAddress();
@@ -194,23 +213,65 @@ describe("VestPay off-chain", () => {
     const contract = await testContract();
     // At the schedule midpoint half the total is vested: 5 of 10 ADA.
     const mid = DATUM.start + (DATUM.end - DATUM.start) / 2;
+    // The builder slot-aligns `now` (the validator reads `now` from the
+    // validity lower bound, which Mesh rounds UP to a slot boundary), so the
+    // expected payout is the vested amount at the ALIGNED time, not the raw
+    // midpoint — up to ~8 lovelace more over this 15-day schedule.
+    const alignedMid = timeAt("preprod", slotAt("preprod", mid, "up"));
+    const expectedVested = vestedOf(DATUM, alignedMid);
     const utxo = vestingUtxo(contract.scriptAddress(), DATUM, DATUM.total);
     const built = await contract.claim(utxo as never, { now: mid });
     expect(built.fee).toBeGreaterThan(0n);
     // The beneficiary's key hash must be a required signer of the tx.
     expect(built.tx).toContain(BENEFICIARY_HASH);
-    // Explicit payout: 5 ADA to the beneficiary address.
+    // Explicit payout: the vested amount at the aligned time.
     const paid = outputOf(built, "vestPayPaid");
     expect(paid.address).toBe(BENEFICIARY);
-    expect(paid.value.lovelace).toBe(5_000_000n);
-    // Continuing output: 5 ADA back to the script, claimed updated to 5 ADA.
+    expect(paid.value.lovelace).toBe(expectedVested);
+    // Continuing output: the remainder back to the script, claimed updated to
+    // the vested amount at the aligned time.
     const cont = outputOf(built, "vestPayLock");
     expect(cont.address).toBe(contract.scriptAddress());
-    expect(cont.value.lovelace).toBe(5_000_000n);
+    expect(cont.value.lovelace).toBe(DATUM.total - expectedVested);
     const datum = deserializeVestPayDatum(cont.datum!.data.content);
-    expect(datum.claimed).toBe(5_000_000n);
+    expect(datum.claimed).toBe(expectedVested);
     expect(datum.total).toBe(DATUM.total);
   });
+
+  it.runIf(hasScript)(
+    "pays the validator's amount when `now` falls mid-slot (slot-rounding regression)",
+    async () => {
+      const contract = await testContract();
+      // Regression test for the live preprod failure of 11 Dec 2026: a claim
+      // built from a wall-clock `now` mid-slot paid `vested(now)`, but the
+      // validator reads `now` from the validity lower bound, which Mesh rounds
+      // UP to the next slot — up to 1 s later, ~1.4 lovelace/s at 5 ADA over
+      // 60 minutes — so the script demanded more than the payout and failed.
+      // Pick a `now` half a second into a slot: the validator's `now` is the
+      // NEXT slot start, ~500 ms later, and the vested amount there is a few
+      // lovelace higher than the naive value at `now`.
+      const mid = DATUM.start + (DATUM.end - DATUM.start) / 2;
+      const slotStart = timeAt("preprod", slotAt("preprod", mid, "down"));
+      const now = slotStart + 500;
+      const alignedNow = timeAt("preprod", slotAt("preprod", now, "up"));
+      expect(alignedNow).toBe(slotStart + 1000);
+      const expectedVested = vestedOf(DATUM, alignedNow);
+      const naiveVested = vestedOf(DATUM, now);
+      // The fix must matter for this input: the aligned amount is strictly
+      // higher than the naive one (otherwise the test proves nothing).
+      expect(expectedVested).toBeGreaterThan(naiveVested);
+      const utxo = vestingUtxo(contract.scriptAddress(), DATUM, DATUM.total);
+      const built = await contract.claim(utxo as never, { now });
+      const paid = outputOf(built, "vestPayPaid");
+      expect(paid.address).toBe(BENEFICIARY);
+      expect(paid.value.lovelace).toBe(expectedVested);
+      // The continuing datum must also carry the aligned vested amount, or
+      // the validator rejects the continuation as well.
+      const cont = outputOf(built, "vestPayLock");
+      const datum = deserializeVestPayDatum(cont.datum!.data.content);
+      expect(datum.claimed).toBe(expectedVested);
+    },
+  );
 
   it.runIf(hasScript)("builds a full claim with no continuing output", async () => {
     const contract = await testContract();
@@ -227,7 +288,8 @@ describe("VestPay off-chain", () => {
   it.runIf(hasScript)("refuses a claim before the cliff", async () => {
     const contract = await testContract();
     const utxo = vestingUtxo(contract.scriptAddress(), DATUM, DATUM.total);
-    await expect(contract.claim(utxo as never, { now: DATUM.cliff - 1 })).rejects.toThrow(
+    // 60 s before the cliff: slot alignment (≤1 s) cannot push this over it.
+    await expect(contract.claim(utxo as never, { now: DATUM.cliff - 60_000 })).rejects.toThrow(
       /Nothing claimable/,
     );
   });
@@ -265,8 +327,11 @@ describe("VestPay off-chain", () => {
   it.runIf(hasScript)("refuses a cancel before recovery_time", async () => {
     const contract = await testContract();
     const utxo = vestingUtxo(contract.scriptAddress(), DATUM, DATUM.total);
+    // 60 s before recovery_time: slot alignment (≤1 s) cannot push this
+    // over it. (A request 1 ms before recovery_time would legitimately
+    // build: the aligned `now` the validator sees is at/after recovery.)
     await expect(
-      contract.cancel(utxo as never, { now: DATUM.recoveryTime - 1 }),
+      contract.cancel(utxo as never, { now: DATUM.recoveryTime - 60_000 }),
     ).rejects.toThrow(/Cannot cancel before recovery_time/);
   });
 });

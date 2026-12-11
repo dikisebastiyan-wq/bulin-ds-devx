@@ -7,7 +7,9 @@ import {
   output,
   resolvePaymentKeyHash,
   resolveScriptHash,
+  slotAt,
   spend,
+  timeAt,
   TxBuilder,
   TxWallet,
   UTxO,
@@ -207,11 +209,21 @@ function utxoRefOf(utxo: UTxO): string {
  * CEILING, not the final cost: when the builder has an evaluator (the
  * production path), the script is still evaluated, and the build fails with
  * EXUNITS_TOO_LOW if the script needs more than this. The ceiling only lets
- * fully-offline builds (evaluator: null, used by the tests) complete. A
- * vesting validator is small; 1M mem / 100M steps is far above what it needs
- * and far below the per-tx limits (14M mem / 10B steps).
+ * fully-offline builds (evaluator: null, used by the tests) complete.
+ *
+ * Measured live on the preprod demo claim (11 Dec 2026): the validator needs
+ * 446,196 mem / 161,798,046 steps — the folds over inputs/outputs and datum
+ * checks cost far more steps than the 100M ceiling this constant used to
+ * declare, so a claim built with that ceiling failed evaluation (first at
+ * the node, then at the local evaluator). The ceiling below keeps ~2x
+ * headroom over the measured cost while staying far below the per-tx limits
+ * (14M mem / 10B steps). The fee grows with the declared budget
+ * (~0.08 ADA at preprod prices), so do not inflate it further without need.
  */
-export const DEFAULT_EX_UNITS = { mem: 1_000_000, steps: 100_000_000 } as const;
+export const DEFAULT_EX_UNITS = { mem: 1_000_000, steps: 300_000_000 } as const;
+
+/** Measured script cost of the preprod demo claim (11 Dec 2026). See above. */
+export const MEASURED_CLAIM_EX_UNITS = { mem: 446_196, steps: 161_798_046 } as const;
 
 export type VestPayContractInput = {
   /**
@@ -276,11 +288,13 @@ export class VestPayContract {
   private readonly provider: VestPayProvider;
   private readonly payer: TxWallet | PayerSnapshot;
   private readonly builder: TxBuilder;
+  private readonly network: NetworkInput;
   private readonly vestPayCompiledCode: string;
 
   constructor(input: VestPayContractInput) {
     this.provider = input.provider;
     this.payer = input.wallet;
+    this.network = input.network;
     // One builder builds every transaction. It reads protocol parameters and
     // cost models from the provider, and works out the scripts' execution
     // units with Mesh's local evaluator: no provider evaluation endpoint needed.
@@ -308,6 +322,24 @@ export class VestPayContract {
   /** Script hash of the vestpay validator (28-byte hex). */
   scriptHash(): string {
     return resolveScriptHash(this.vestPayCompiledCode, LANGUAGE_VERSION);
+  }
+
+  /**
+   * Align a POSIX-ms `now` to the slot boundary the validator will actually
+   * see. Mesh converts `validity({ from: now })` with `slotAt(network, now,
+   * "up")`, and the ledger reports the validity lower bound as the POSIX
+   * time of that slot's start — so the validator's `now` is
+   * `timeAt(slotAt(now, "up"))`, up to one slot later than the wall clock
+   * (1 s on preprod). At 5 ADA over 60 minutes that is ~1.4 lovelace per
+   * second of drift, enough to make the validator demand MORE than the
+   * off-chain payout and fail the script (seen live on preprod, 11 Dec 2026:
+   * a claim built from `Date.now()` evaluated with a ~1 s later `now`).
+   * Every time-dependent calculation — `paid`, the continuing datum's
+   * `claimed`, and the validity range itself — must use THIS aligned value,
+   * never the raw wall clock, so the builder and the validator agree exactly.
+   */
+  alignNow(now: number): number {
+    return timeAt(this.network, slotAt(this.network, now, "up"));
   }
 
   /**
@@ -363,6 +395,10 @@ export class VestPayContract {
    * (before building) when nothing is claimable, when `paid` is below the
    * min-UTxO floor for a payout output, or when the remainder would fall
    * below the min-UTxO floor for a continuing output.
+   *
+   * `now` is slot-aligned first (see `alignNow`): the validator reads `now`
+   * from the validity-range lower bound, which Mesh rounds UP to a slot
+   * boundary, so all amounts are computed at the aligned time.
    */
   claim = async (
     vestingUtxo: UTxO,
@@ -370,7 +406,7 @@ export class VestPayContract {
   ): Promise<BuiltTx> => {
     const datum = VestPayContract.datumOf(vestingUtxo);
     validateVestPayDatum(datum);
-    const now = opts.now ?? Date.now();
+    const now = this.alignNow(opts.now ?? Date.now());
     const vested = vestedOf(datum, now);
     const paid = claimableOf(datum, now);
     if (paid <= 0n) {
@@ -435,6 +471,9 @@ export class VestPayContract {
    * the locker address. No continuing output; the vault closes. The payer
    * MUST be the locker's wallet. Refuses (before building) when `now` is
    * before `recoveryTime` or the vault is underfunded (`vault < due`).
+   *
+   * `now` is slot-aligned first (see `alignNow`), same as `claim`: the
+   * validator's `due` is computed at the aligned time.
    */
   cancel = async (
     vestingUtxo: UTxO,
@@ -442,7 +481,7 @@ export class VestPayContract {
   ): Promise<BuiltTx> => {
     const datum = VestPayContract.datumOf(vestingUtxo);
     validateVestPayDatum(datum);
-    const now = opts.now ?? Date.now();
+    const now = this.alignNow(opts.now ?? Date.now());
     if (now < datum.recoveryTime) {
       throw new Error(
         `Cannot cancel before recovery_time (${new Date(datum.recoveryTime).toISOString()}); now is ${new Date(now).toISOString()}`,

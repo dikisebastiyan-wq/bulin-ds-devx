@@ -1,18 +1,31 @@
 # VestPay — Preprod deployment notes
 
 Network: **preprod** (`CARDANO_NETWORK=preprod`, magic 1).
-Status: **11 Dec 2026 ~10:50 WITA — deploy wallet ready, funding BLOCKED,
-demo lock/claim not yet executed.**
+Status: **11 Dec 2026 ~11:10 WITA — demo lock + partial claim VERIFIED on
+preprod** (see "Demo results" below). The remaining 3.270834 ADA is still
+locked in the script; a full claim / cancel after `end` / `recovery_time`
+is possible from the CLI but is not part of this demo.
 
 ## Deploy wallet (fresh, hackathon-only, testnet)
 
-- Address: `addr_test1qqk0qqvuz42w3zgumwe698fmyx7009f9jk3ymdtgyr0ss8gup6as8ggf82fp4f0hcck5j7h74u6y5erq9rp7w8z4yu2qahscdp`
-- Balance: **0 tADA** (fresh wallet, never funded — both faucet attempts
-  below failed, no other incoming tx possible).
+- Address (used for the demo): `addr_test1qzjvjqkc34895yhmlzs4ey654pukat0st97qr46e3x2cg68y8strflm2tthzeqen62qptgfuy2p7e8pf2zcgtaf3m7rs709xvr`
+- Balance: **10,000 tADA** from the official faucet (11 Dec 2026 ~10:45
+  WITA, tx
+  `d8241e737462955f58cd6e9cb7a3a32fe6d033dc47a9e3680803ffad014f6bfe`,
+  block 5514978), minus demo spend (lock 5 ADA + fees).
 - Mnemonic: fresh 24-word mnemonic generated 11 Dec 2026, stored **only**
-  in `~/.config/bulin-ds-devx/deploy-wallet.json` (mode 600, outside the
+  in `~/.config/bulin-ds-devx/deploy-wallet-2.json` (mode 600, outside the
   repo). **Never commit it, never paste it in chat.** The same wallet is
   locker and beneficiary for the demo.
+- First deploy wallet
+  (`addr_test1qqk0qqvuz42w3zgumwe698fmyx7009f9jk3ymdtgyr0ss8gup6as8ggf82fp4f0hcck5j7h74u6y5erq9rp7w8z4yu2qahscdp`,
+  mnemonic in `~/.config/bulin-ds-devx/deploy-wallet.json`) was **not**
+  used for the demo: its faucet claim landed on **Preview**, not preprod
+  (10,000 tADA, tx
+  `e5232a636ea27aa660f8877e82ece7097b72dcaecf4bce5b01c01e202ecae3eb`,
+  Preview block 4947237), because the faucet form defaults to the Preview
+  environment. The 1-request-per-address-per-24h limit then forced a fresh
+  address for the preprod claim.
 - The wallet is funded in the off-chain CLI via `MNEMONIC` in gitignored
   `off-chain/.env.local` (see `off-chain/.env.example`).
 
@@ -33,7 +46,10 @@ Official faucet: https://docs.cardano.org/cardano-testnets/tools/faucet/
   needs a faucet account signup.
 - **What is needed:** one captcha click on the web form by a human
   (parent agent browser task or Diki on his phone), OR a valid faucet API
-  key. After funding, verify:
+  key. **Lesson from 11 Dec 2026: the form defaults to the Preview
+  environment — select Preprod Testnet explicitly before submitting, or
+  the 10,000 tADA lands on Preview and the address is rate-limited for
+  24 h.** After funding, verify:
   `https://preprod.koios.rest/api/v1/address_info` (POST) or
   https://preprod.cardanoscan.io/address/<address>.
 
@@ -49,9 +65,17 @@ Derived offline with the off-chain `VestPayContract` (no chain access).
 | Script address (preprod) | `addr_test1wqx2f4xfttw7lslp6ufafzygttzlcrjc3d7dwycu6l04dkcg9ck08` |
 | Minting policy | **None — VestPay has no minting policy** |
 
-## Demo plan (run once funded)
+## Demo results (executed live, 11 Dec 2026 ~11:00–11:10 WITA)
 
-From `off-chain/`, with `MNEMONIC` set and `CARDANO_NETWORK=preprod`:
+From `off-chain/`, with `MNEMONIC` set and `CARDANO_NETWORK=preprod`.
+Schedule: start=now, cliff=now+10min, end=now+1h, recovery=now+2h;
+locker = beneficiary = deploy wallet-2.
+
+| Step | Result |
+|---|---|
+| Lock 5 ADA | tx [`ee3d78cce735238a72af91d68ed3e35bdcd0bf5e8bfc97dd54102337f1b4e3dc`](https://preprod.cardanoscan.io/transaction/ee3d78cce735238a72af91d68ed3e35bdcd0bf5e8bfc97dd54102337f1b4e3dc), block 5514984 |
+| Partial claim (after cliff) | tx [`9a3f7ffd29c352fc7719ef8ed13eb3e8cc8938be46875e2c3cd3adfc398aec5d`](https://preprod.cardanoscan.io/transaction/9a3f7ffd29c352fc7719ef8ed13eb3e8cc8938be46875e2c3cd3adfc398aec5d), block 5515041 — **1.729166 ADA** paid to the beneficiary, fee 391,483 lovelace |
+| Remaining in script | **3.270834 ADA** still locked at the script address with a continuing datum (`claimed` updated to the vested amount). Full claim after `end`, or cancel after `recovery_time`, via the CLI below. |
 
 ```bash
 # Lock 5 ADA for the deploy wallet itself, short schedule so the claim is demoable.
@@ -63,10 +87,33 @@ npx tsx src/cli.ts claim <lockTxHash>
 npx tsx src/cli.ts cancel <lockTxHash>
 ```
 
-Record here after the run: lock tx hash, claim tx hash, explorer links
-(`https://preprod.cardanoscan.io/transaction/<hash>`), and the final
-script address/hash. Then update the Preprod deployment table in
-`README.md` with the same values.
+### Bugs found live, and the fixes (both in this commit)
+
+1. **Slot-rounding of `now` (first claim failed script evaluation).**
+   The off-chain builder computed `paid`/`vested` from `Date.now()`,
+   but the validator reads `now` from the validity-range lower bound,
+   which Mesh rounds UP to the next slot (`slotAt(network, now, "up")`)
+   — up to 1 s later on preprod, ~1.4 lovelace/s at 5 ADA over 60 min.
+   The validator therefore demanded more than the builder paid, and the
+   script failed. Fix: `VestPayContract.alignNow()` aligns every
+   time-dependent calculation (`paid`, continuing datum `claimed`, and
+   the validity range itself — same for `cancel`'s `due`) to
+   `timeAt(slotAt(now, "up"))`, so builder and validator agree exactly.
+   Two regression tests pin this (`contract.test.ts`).
+2. **Redeemer ex-units ceiling too low (claim also failed evaluation).**
+   The validator needs 446,196 mem / 161,798,046 steps on a claim, but
+   the declared ceiling was 1M mem / 100M steps, so evaluation failed
+   (first at the node, then at the local evaluator). Fix:
+   `DEFAULT_EX_UNITS` raised to 1M mem / 300M steps (~2x headroom over
+   the measured cost, far below the 14M mem / 10B steps per-tx limits);
+   the measured cost is pinned as `MEASURED_CLAIM_EX_UNITS` with a test
+   asserting the ceiling keeps ≥1.5x headroom. The fee grows with the
+   declared budget (~0.08 ADA at preprod prices), so do not inflate it
+   further without need.
+
+Both fixes are documented in `spec/vestpay.md` (slot-alignment rule) and
+in the code comments. The claim above is the **second** attempt, after
+both fixes; the first attempt failed evaluation for these two reasons.
 
 ## Providers (read path, no paid key)
 
